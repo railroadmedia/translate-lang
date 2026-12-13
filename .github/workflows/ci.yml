@@ -1,0 +1,26 @@
+name: ci
+
+# Tests only: no secrets, no deploy, read-only token. Pull requests run in their own head's context (no
+# pull_request_target), so a fork's code never gets more than read access.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo test --locked
