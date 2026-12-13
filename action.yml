@@ -1,0 +1,173 @@
+name: translate-lang
+description: >
+  Translates a repo's lang files through musora-translate and commits the result to a pull request's branch. The
+  caller's workflow runs it on pull_request (opened, synchronize, reopened) with a path filter on its lang files and
+  grants `contents: read` and `id-token: write`; musora-translate's ALLOWED_REPOS must list the caller's repo. Any other event,
+  and a pull request from a fork (no OIDC token), does nothing; the default branch gets its translations through the
+  pull requests merged into it. It commits with a token the service makes for the caller's repo from the
+  musora-translate GitHub App, which must be installed on the repo.
+
+inputs:
+  app:
+    description: The app's name in the service, the caller repo's name in lowercase (an OIDC caller may use only its own)
+    required: true
+  source:
+    description: The English lang directory (lang/en), or one file for a single file per locale (locales/en.json)
+    required: true
+  target:
+    description: The translated lang directory or file, with {locale} for the locale (lang/{locale}, locales/{locale}.json)
+    required: true
+  locales:
+    description: Space-separated <locale in target>=<service lang> pairs
+    default: es=es-419
+  format:
+    description: laravel-php (Laravel lang arrays) or json
+    required: true
+  url:
+    description: The service
+    default: https://translate.musora.com
+  instrument:
+    description: The instrument the glossary applies for (all, drums, piano, guitar, voice, bass)
+    default: all
+  timeout:
+    description: Seconds to wait for pending strings; those still pending stay in English until the next run
+    default: '900'
+
+runs:
+  using: composite
+  steps:
+    # Runs only when the pushed commits (the whole pull request, when it's opened or reopened) change the source, so a
+    # pull request that only adds the workflow or a locale gets no files; the next one that changes the source
+    # translates everything. The bot's own commit is skipped by its author, and it only touches the target: that keeps
+    # it from running again.
+    - name: Check what changed
+      id: guard
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SOURCE: ${{ inputs.source }}
+        ACTION: ${{ github.event.action }}
+        BEFORE: ${{ github.event.before }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      run: |
+        run=false
+        if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+          echo "Runs on pull_request only, not $GITHUB_EVENT_NAME."
+        elif [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+          echo "A pull request from a fork ($HEAD_REPO) gets no translations."
+        elif [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA" --jq .commit.author.name)" = "musora-translate[bot]" ]; then
+          echo "The head commit is the bot's own."
+        else
+          base=$BASE_SHA
+          [ "$ACTION" = synchronize ] && [ -n "$BEFORE" ] && base=$BEFORE
+          if ! files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$HEAD_SHA" --jq '.files[].filename'); then
+            run=true  # e.g. a force push whose old head is gone
+          else
+            # The compare API lists at most 300 files; with that many, run anyway.
+            count=$(printf '%s' "$files" | grep -c . || true)
+            # The source itself (a single file) or anything under it (a directory).
+            { [ "$count" -ge 300 ] || printf '%s\n' "$files" |
+              awk -v s="${SOURCE%/}" '$0 == s || index($0, s "/") == 1 { f = 1 } END { exit !f }'; } && run=true
+          fi
+        fi
+        echo "run=$run" >> "$GITHUB_OUTPUT"
+        echo "branch=$HEAD_REF" >> "$GITHUB_OUTPUT"
+        echo "Translate: $run"
+
+    # A token from the service's musora-translate GitHub App that may write this repo's contents for an hour, so the
+    # commit runs the repo's checks and the repo holds no secret. The App must be installed on the repo.
+    - name: Commit token
+      if: steps.guard.outputs.run == 'true'
+      id: token
+      shell: bash
+      env:
+        URL: ${{ inputs.url }}
+      run: |
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::the calling job needs permissions: id-token: write"; exit 1
+        fi
+        oidc=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${URL%/}" | jq -r .value)
+        echo "::add-mask::$oidc"
+        if ! answer=$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer $oidc" "${URL%/}/v1/github-token"); then
+          echo "::error::musora-translate gave no commit token: $answer"; exit 1
+        fi
+        token=$(jq -r .token <<<"$answer")
+        echo "::add-mask::$token"
+        echo "token=$token" >> "$GITHUB_OUTPUT"
+
+    # The pull request's branch, not its merge ref, so the commit goes onto the branch.
+    - if: steps.guard.outputs.run == 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        ref: ${{ steps.guard.outputs.branch }}
+        token: ${{ steps.token.outputs.token }}
+
+    - name: Cache key
+      if: steps.guard.outputs.run == 'true'
+      id: key
+      shell: bash
+      run: echo "lock=$(sha256sum "$GITHUB_ACTION_PATH/Cargo.lock" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+    - if: steps.guard.outputs.run == 'true'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ~/.cache/translate-sync-target
+        key: translate-sync-${{ runner.os }}-${{ steps.key.outputs.lock }}
+        restore-keys: translate-sync-${{ runner.os }}-
+
+    - name: Build translate-sync
+      if: steps.guard.outputs.run == 'true'
+      shell: bash
+      run: |
+        cargo build -q --locked -p translate-sync --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" \
+          --target-dir ~/.cache/translate-sync-target
+        echo ~/.cache/translate-sync-target/debug >> "$GITHUB_PATH"
+
+    - name: Translate
+      if: steps.guard.outputs.run == 'true'
+      shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        APP: ${{ inputs.app }}
+        SOURCE: ${{ inputs.source }}
+        TARGET: ${{ inputs.target }}
+        LOCALES: ${{ inputs.locales }}
+        FORMAT: ${{ inputs.format }}
+        INSTRUMENT: ${{ inputs.instrument }}
+        TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        # A fresh OIDC token: the build before this step can outlast the commit token step's.
+        TRANSLATE_TOKEN=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${URL%/}" | jq -r .value)
+        echo "::add-mask::$TRANSLATE_TOKEN"
+        export TRANSLATE_TOKEN
+        locales=(); for l in $LOCALES; do locales+=(--locale "$l"); done
+        translate-sync sync --url "$URL" --app "$APP" --source "$SOURCE" --target "$TARGET" "${locales[@]}" \
+          --format "$FORMAT" --instrument "$INSTRUMENT" --timeout "$TIMEOUT"
+        translate-sync check --source "$SOURCE" --target "$TARGET" "${locales[@]}" --format "$FORMAT"
+
+    - name: Commit
+      if: steps.guard.outputs.run == 'true'
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+        LOCALES: ${{ inputs.locales }}
+        BRANCH: ${{ steps.guard.outputs.branch }}
+      run: |
+        for l in $LOCALES; do git add -A -- "${TARGET//\{locale\}/${l%%=*}}"; done
+        if git diff --cached --quiet; then
+          echo "Translations are up to date." | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+        fi
+        git config user.name "musora-translate[bot]"
+        git config user.email "musora-translate[bot]@users.noreply.github.com"
+        git commit -q -m "chore: update translations"
+        git pull -q --rebase origin "$BRANCH"
+        git push -q origin "HEAD:$BRANCH"
+        echo "Committed the translations to $BRANCH." | tee -a "$GITHUB_STEP_SUMMARY"
