@@ -17,6 +17,12 @@ The service authenticates every call itself:
 - A copy or fork of the action, or another repo running it, gets an OIDC token naming that repo, which is refused.
   Pull requests from forks get no OIDC token and are skipped.
 
+The boundary is push access to an allowed repo. On `pull_request`, GitHub runs the workflow file from the pull
+request's branch, so anyone who can push a branch to that repo can change the workflow and get its commit token. The
+token is meant for people who can already push there. So a caller must keep its default branch protected against that
+token (never list the musora-translate App as a ruleset bypass actor), and must not allow repos whose pushers it
+doesn't trust.
+
 ## Supply chain
 
 - `main` changes only by pull request: no direct pushes, force pushes or deletion; only admins can merge.
