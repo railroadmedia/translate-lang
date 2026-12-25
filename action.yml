@@ -30,7 +30,7 @@ inputs:
     description: The instrument the glossary applies for (all, drums, piano, guitar, voice, bass)
     default: all
   timeout:
-    description: Seconds to wait for pending strings; those still pending stay in English until the next run
+    description: Seconds to wait for pending strings, not counting time the service was away; those still pending stay in English until the next run
     default: '900'
 
 runs:
@@ -77,35 +77,7 @@ runs:
         echo "branch=$HEAD_REF" >> "$GITHUB_OUTPUT"
         echo "Translate: $run"
 
-    # A token from the service's musora-translate GitHub App that may write this repo's contents for an hour, so the
-    # commit runs the repo's checks and the repo holds no secret. The App must be installed on the repo.
-    - name: Commit token
-      if: steps.guard.outputs.run == 'true'
-      id: token
-      shell: bash
-      env:
-        URL: ${{ inputs.url }}
-      run: |
-        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
-          echo "::error::the calling job needs permissions: id-token: write"; exit 1
-        fi
-        oidc=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${URL%/}" | jq -r .value)
-        echo "::add-mask::$oidc"
-        if ! answer=$(curl -sS --fail-with-body -X POST -H "Authorization: Bearer $oidc" "${URL%/}/v1/github-token"); then
-          echo "::error::musora-translate gave no commit token: $answer"; exit 1
-        fi
-        token=$(jq -r .token <<<"$answer")
-        echo "::add-mask::$token"
-        echo "token=$token" >> "$GITHUB_OUTPUT"
-
-    # The pull request's branch, not its merge ref, so the commit goes onto the branch.
-    - if: steps.guard.outputs.run == 'true'
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      with:
-        ref: ${{ steps.guard.outputs.branch }}
-        token: ${{ steps.token.outputs.token }}
-
+    # Built before the checkout, as the next step already uses it.
     - name: Cache key
       if: steps.guard.outputs.run == 'true'
       id: key
@@ -130,6 +102,30 @@ runs:
           --target-dir ~/.cache/translate-sync-target
         echo ~/.cache/translate-sync-target/debug >> "$GITHUB_PATH"
 
+    # A token from the service's musora-translate GitHub App that may write this repo's contents for an hour, so the
+    # commit runs the repo's checks and the repo holds no secret. The App must be installed on the repo.
+    - name: Commit token
+      if: steps.guard.outputs.run == 'true'
+      id: token
+      shell: bash
+      env:
+        URL: ${{ inputs.url }}
+        TRANSLATE_TOKEN: ''
+      run: |
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::the calling job needs permissions: id-token: write"; exit 1
+        fi
+        token=$(translate-sync commit-token --url "$URL")
+        echo "::add-mask::$token"
+        echo "token=$token" >> "$GITHUB_OUTPUT"
+
+    # The pull request's branch, not its merge ref, so the commit goes onto the branch.
+    - if: steps.guard.outputs.run == 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        ref: ${{ steps.guard.outputs.branch }}
+        token: ${{ steps.token.outputs.token }}
+
     - name: Translate
       if: steps.guard.outputs.run == 'true'
       shell: bash
@@ -142,12 +138,9 @@ runs:
         FORMAT: ${{ inputs.format }}
         INSTRUMENT: ${{ inputs.instrument }}
         TIMEOUT: ${{ inputs.timeout }}
+        # Empty: translate-sync asks GitHub for the job's own token, and for a new one during a long wait.
+        TRANSLATE_TOKEN: ''
       run: |
-        # A fresh OIDC token: the build before this step can outlast the commit token step's.
-        TRANSLATE_TOKEN=$(curl -sf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${URL%/}" | jq -r .value)
-        echo "::add-mask::$TRANSLATE_TOKEN"
-        export TRANSLATE_TOKEN
         locales=(); for l in $LOCALES; do locales+=(--locale "$l"); done
         translate-sync sync --url "$URL" --app "$APP" --source "$SOURCE" --target "$TARGET" "${locales[@]}" \
           --format "$FORMAT" --instrument "$INSTRUMENT" --timeout "$TIMEOUT"

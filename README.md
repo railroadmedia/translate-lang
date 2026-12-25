@@ -29,7 +29,7 @@ jobs:
     name: Translate lang/en
     runs-on: ubuntu-latest
     steps:
-      - uses: railroadmedia/translate-lang@<full commit sha> # v1
+      - uses: railroadmedia/translate-lang@<full commit sha> # v1.1
         with:
           app: musora-platform-backend
           source: lang/en
@@ -53,23 +53,29 @@ can't change what runs in your repo, and every update is a reviewed change to yo
 | `timeout` | Seconds to wait for pending strings; the rest stay English until the next run | `900` |
 
 What it does: it skips (in seconds) unless the pushed commits change `source`, on any event but `pull_request`, on a
-fork's pull request (no OIDC token), and on its own commit. Otherwise it gets a one-hour commit token for the calling
-repo from the service, checks out the branch, builds `translate-sync` (cached), sends the English to the service,
+fork's pull request (no OIDC token), and on its own commit. Otherwise it builds `translate-sync` (cached), gets a
+one-hour commit token for the calling repo from the service, checks out the branch, sends the English to the service,
 waits for the translations, writes the target files, checks them against the source, and commits and pushes them.
 Strings still pending at the timeout stay in English until the next run.
+
+If the service is away (no connection, a timeout, 502, 503 or 504), each request is tried again every 30 seconds for up
+to five minutes, and that time doesn't count towards `timeout`. Any other refusal fails the check at once.
 
 ## translate-sync
 
 ```
 translate-sync sync --url <service> --app <app> --source lang/en --target 'lang/{locale}' --locale es=es-419 \
   --format laravel-php|json [--instrument all] [--timeout 900]
+translate-sync commit-token --url <service>
 translate-sync check --source lang/en --target 'lang/{locale}' --locale es=es-419 --format laravel-php|json
 ```
 
-`sync` needs `TRANSLATE_TOKEN` (a GitHub OIDC token or a service token); `check` is the offline parity check. A
-Laravel lang file is read through `php`. Build and test with `cargo test --locked`.
+`sync` and `commit-token` use `TRANSLATE_TOKEN` (a service token) when it's set, else the GitHub job's own OIDC token
+(`id-token: write`). `commit-token` prints the token the action commits with; the service gives one only to an allowed
+workflow. `check` is the offline parity check. A Laravel lang file is read through `php`. Build and test with
+`cargo test --locked`.
 
 ## Releases
 
-Changes reach `main` only by pull request. A release is an annotated tag (`v1`) on a `main` commit; only admins can
-create or move `v*` tags. Callers then move their pinned SHA in a pull request of their own.
+Changes reach `main` only by pull request. A release is an annotated tag (`v1`, `v1.1`) on a `main` commit; only
+admins can create or move `v*` tags. Callers then move their pinned SHA in a pull request of their own.
