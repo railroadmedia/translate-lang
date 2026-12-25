@@ -6,7 +6,11 @@
 //!   characters goes as a fingerprint, `service_key`), waits on
 //!   `GET /v1/strings` while any is pending, and writes each locale's files under `--target`: the same files and order,
 //!   each text that has a served translation, and nothing for the rest, so the app falls back to English for them.
-//!   Target files without a source are deleted. The token is TRANSLATE_TOKEN (a GitHub OIDC token or a `tr_` one).
+//!   Target files without a source are deleted.
+//! `translate-sync commit-token --url <service>` prints the token `POST /v1/github-token` gives the calling repo's
+//!   workflow for its commit.
+//! Both keep trying for five minutes while the service is away (`retry`). The token they send is TRANSLATE_TOKEN (a
+//!   `tr_` one, by hand), or without it the GitHub job's own OIDC token (`Token::Github`).
 //! `translate-sync check --source … --target … --locale … --format …` is the parity check, without the service: every
 //!   target file has a source file and no key the source lacks.
 //! `--source` may also be one file (`locales/en.json`, with `--target 'locales/{locale}.json'`), for apps that keep a
@@ -15,10 +19,11 @@
 
 mod tree;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -27,6 +32,7 @@ use tree::Node;
 const USAGE: &str = "usage: translate-sync sync --url <service> --app <app> --source <dir or file>
          --target <dir or file with {locale}>
          --locale <dir locale>=<service lang>… --format laravel-php|json [--instrument <i>] [--timeout <seconds>]
+       translate-sync commit-token --url <service>
        translate-sync check --source <dir or file> --target <dir or file with {locale}> --locale <dir locale>=<service lang>…
          --format laravel-php|json";
 /// The most strings `POST /v1/strings` takes at once.
@@ -36,6 +42,11 @@ const MAX_EN: usize = 5000;
 /// The longest key the service takes, in UTF-16 units as it counts them.
 const MAX_KEY: usize = 255;
 const POLL: Duration = Duration::from_secs(10);
+/// How often a request is repeated while the service is away, and for how long.
+const RETRY: Duration = Duration::from_secs(30);
+const AWAY: Duration = Duration::from_secs(300);
+/// How long one GitHub OIDC token is used. They live for minutes, less than a wait for translations can take.
+const FRESH: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Format {
@@ -223,50 +234,215 @@ fn render(node: &Node, format: Format) -> String {
     }
 }
 
+/// A request that got no answer.
+#[derive(Debug, PartialEq)]
+enum Failed {
+    /// No connection, or it broke or timed out: worth repeating.
+    Away(String),
+    Other(String),
+}
+
+type Reply = Result<(u16, Value), Failed>;
+
 /// The service, behind a trait so the flow can be tested without it.
 trait Service {
-    fn post(&self, body: &Value) -> Result<(u16, Value), String>;
-    fn get(&self, query: &[(&str, &str)]) -> Result<(u16, Value), String>;
+    fn post(&self, body: &Value) -> Reply;
+    fn get(&self, query: &[(&str, &str)]) -> Reply;
+    fn commit_token(&self) -> Reply;
     fn sleep(&self, d: Duration);
+    /// Time since some fixed moment.
+    fn now(&self) -> Duration;
+    fn say(&self, line: &str);
+}
+
+/// Makes a request, again every `RETRY` for up to `AWAY` while the service is away: no connection, a timeout, 502, 503
+/// or 504. Any other answer is returned as it is. Only for requests that are safe to repeat.
+fn retry(
+    svc: &impl Service,
+    what: &str,
+    request: impl Fn() -> Reply,
+) -> Result<(u16, Value), String> {
+    let start = svc.now();
+    loop {
+        let why = match request() {
+            Ok((status @ 502..=504, res)) => format!("{status} {res}"),
+            Ok(answer) => return Ok(answer),
+            Err(Failed::Away(e)) => e,
+            Err(Failed::Other(e)) => return Err(format!("{what}: {e}")),
+        };
+        if svc.now() - start + RETRY > AWAY {
+            return Err(format!(
+                "{what}: {why} (the service was away for {} minutes)",
+                AWAY.as_secs() / 60
+            ));
+        }
+        svc.say(&format!(
+            "{what}: the service is away ({why}), trying again in {} seconds",
+            RETRY.as_secs()
+        ));
+        svc.sleep(RETRY);
+    }
+}
+
+enum Token {
+    Given(String),
+    /// The job's own OIDC token, asked from GitHub (the job needs `id-token: write`) and replaced once it's `FRESH` old.
+    Github {
+        request_url: String,
+        request_token: String,
+        fresh: Duration,
+        current: RefCell<Option<(String, Instant)>>,
+    },
+}
+
+impl Token {
+    /// TRANSLATE_TOKEN, else what GitHub gives the job to ask for its token with.
+    fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Token, String> {
+        let var = |name| var(name).filter(|v| !v.is_empty());
+        if let Some(token) = var("TRANSLATE_TOKEN") {
+            return Ok(Token::Given(token));
+        }
+        match (
+            var("ACTIONS_ID_TOKEN_REQUEST_URL"),
+            var("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+        ) {
+            (Some(request_url), Some(request_token)) => Ok(Token::Github {
+                request_url,
+                request_token,
+                fresh: FRESH,
+                current: RefCell::default(),
+            }),
+            _ => Err("no TRANSLATE_TOKEN, and no GitHub token: the calling job needs permissions: id-token: write".into()),
+        }
+    }
 }
 
 struct Http {
     client: reqwest::blocking::Client,
     url: String,
-    token: String,
+    token: Token,
+    started: Instant,
 }
 
-fn answer(res: reqwest::Result<reqwest::blocking::Response>) -> Result<(u16, Value), String> {
-    let res = res.map_err(|e| e.to_string())?;
-    let status = res.status().as_u16();
-    let text = res.text().map_err(|e| e.to_string())?;
-    Ok((
-        status,
-        serde_json::from_str(&text).unwrap_or(Value::String(text)),
-    ))
+/// A failed request: only one that could not be made at all isn't worth repeating.
+fn failed(e: reqwest::Error) -> Failed {
+    if e.is_builder() || e.is_redirect() {
+        return Failed::Other(e.to_string());
+    }
+    if e.is_timeout() {
+        return Failed::Away("timed out".into());
+    }
+    // reqwest's own text leaves out the reason ("Connection refused"), which is its innermost source.
+    let mut cause: &dyn std::error::Error = &e;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    Failed::Away(format!("no answer: {cause}"))
+}
+
+impl Http {
+    fn new(url: &str, token: Token) -> Http {
+        Http {
+            client: reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .expect("an HTTP client"),
+            url: url.into(),
+            token,
+            started: Instant::now(),
+        }
+    }
+
+    fn bearer(&self) -> Result<String, Failed> {
+        let (request_url, request_token, fresh, current) = match &self.token {
+            Token::Given(token) => return Ok(token.clone()),
+            Token::Github {
+                request_url,
+                request_token,
+                fresh,
+                current,
+            } => (request_url, request_token, fresh, current),
+        };
+        if let Some((token, since)) = &*current.borrow() {
+            if since.elapsed() < *fresh {
+                return Ok(token.clone());
+            }
+        }
+        let res = self
+            .client
+            .get(request_url)
+            .query(&[("audience", &self.url)])
+            .bearer_auth(request_token)
+            .send()
+            .map_err(failed)?;
+        let status = res.status().as_u16();
+        // Never the answer itself: it may hold a token.
+        let refused = format!("GitHub gave no sign-in token: {status}");
+        match status {
+            200 => {}
+            502..=504 => return Err(Failed::Away(refused)),
+            _ => return Err(Failed::Other(refused)),
+        }
+        let body: Value = serde_json::from_str(&res.text().map_err(failed)?).unwrap_or_default();
+        let token = body["value"]
+            .as_str()
+            .ok_or(Failed::Other(refused))?
+            .to_string();
+        // The runner hides it from the log from here on. On stderr: stdout may be captured (`commit-token`).
+        eprintln!("::add-mask::{token}");
+        *current.borrow_mut() = Some((token.clone(), Instant::now()));
+        Ok(token)
+    }
+
+    fn send(&self, request: reqwest::blocking::RequestBuilder) -> Reply {
+        let res = request.bearer_auth(self.bearer()?).send().map_err(failed)?;
+        let status = res.status().as_u16();
+        let text = res.text().map_err(failed)?;
+        Ok((
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        ))
+    }
 }
 
 impl Service for Http {
-    fn post(&self, body: &Value) -> Result<(u16, Value), String> {
-        answer(
+    fn post(&self, body: &Value) -> Reply {
+        self.send(
             self.client
                 .post(format!("{}/v1/strings", self.url))
-                .bearer_auth(&self.token)
-                .json(body)
-                .send(),
+                .json(body),
         )
     }
-    fn get(&self, query: &[(&str, &str)]) -> Result<(u16, Value), String> {
-        answer(
+    fn get(&self, query: &[(&str, &str)]) -> Reply {
+        self.send(
             self.client
                 .get(format!("{}/v1/strings", self.url))
-                .bearer_auth(&self.token)
-                .query(query)
-                .send(),
+                .query(query),
         )
+    }
+    fn commit_token(&self) -> Reply {
+        self.send(self.client.post(format!("{}/v1/github-token", self.url)))
     }
     fn sleep(&self, d: Duration) {
         std::thread::sleep(d)
+    }
+    fn now(&self) -> Duration {
+        self.started.elapsed()
+    }
+    fn say(&self, line: &str) {
+        eprintln!("{line}")
+    }
+}
+
+/// The token the calling repo's workflow commits with.
+fn commit_token(svc: &impl Service) -> Result<String, String> {
+    let what = "POST /v1/github-token";
+    match retry(svc, what, || svc.commit_token())? {
+        (200..=299, res) => match res["token"].as_str() {
+            Some(token) => Ok(token.into()),
+            None => Err(format!("{what}: the answer has no token")),
+        },
+        (status, res) => Err(format!("{what}: {status} {res}")),
     }
 }
 
@@ -313,21 +489,17 @@ fn translate(
             "app": a.app, "lang": lang, "instrument": a.instrument,
             "strings": part.iter().map(|(key, en, file)| json!({ "key": service_key(key), "en": en, "file": file })).collect::<Vec<_>>(),
         });
-        let mut tries = 0;
-        loop {
-            match svc.post(&body)? {
-                (200 | 202, _) => break,
-                (503, _) if tries < 3 => {
-                    tries += 1;
-                    svc.sleep(POLL);
-                }
-                (status, res) => return Err(format!("POST /v1/strings: {status} {res}")),
-            }
+        match retry(svc, "POST /v1/strings", || svc.post(&body))? {
+            (200 | 202, _) => {}
+            (status, res) => return Err(format!("POST /v1/strings: {status} {res}")),
         }
     }
+    // Counts the polls' own waits only, so time the service was away doesn't shorten the wait for translations.
     let mut waited = 0;
     loop {
-        let (status, res) = svc.get(&[("app", &a.app), ("lang", lang)])?;
+        let (status, res) = retry(svc, "GET /v1/strings", || {
+            svc.get(&[("app", &a.app), ("lang", lang)])
+        })?;
         if status != 200 {
             return Err(format!("GET /v1/strings: {status} {res}"));
         }
@@ -354,7 +526,7 @@ fn translate(
         if pending == 0 || waited >= a.timeout {
             return Ok(got);
         }
-        eprintln!("{lang}: {pending} pending");
+        svc.say(&format!("{lang}: {pending} pending"));
         svc.sleep(POLL);
         waited += POLL.as_secs();
     }
@@ -467,6 +639,24 @@ fn check(a: &Args) -> Result<Vec<String>, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let token = || Token::from_env(|name| std::env::var(name).ok());
+    if let [cmd, flag, url] = args.as_slice() {
+        if cmd == "commit-token" && flag == "--url" {
+            return match token()
+                .and_then(|token| commit_token(&Http::new(url.trim_end_matches('/'), token)))
+            {
+                Ok(token) => {
+                    println!("{token}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    // `::error::` puts it on the pull request's check too.
+                    eprintln!("::error::musora-translate gave no commit token: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+    }
     let Some(a) = parse(&args) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -484,17 +674,12 @@ fn main() -> ExitCode {
             }
         };
     }
-    let Ok(token) = std::env::var("TRANSLATE_TOKEN") else {
-        eprintln!("TRANSLATE_TOKEN is not set");
-        return ExitCode::FAILURE;
-    };
-    let http = Http {
-        client: reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .expect("an HTTP client"),
-        url: a.url.clone(),
-        token,
+    let http = match token() {
+        Ok(token) => Http::new(&a.url, token),
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
     };
     match sync(&http, &a) {
         Ok(summary) => {
@@ -517,7 +702,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::io::{BufRead, BufReader, Read, Write};
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
@@ -552,7 +737,12 @@ mod tests {
     }
 
     /// The service: answers each GET from `gets` in turn (the last one repeats), records what was sent.
+    /// While `away` has any, each request of any kind takes its next one instead.
     struct Fake {
+        away: RefCell<Vec<Reply>>,
+        tries: RefCell<u64>,
+        said: RefCell<Vec<String>>,
+        token: Reply,
         posts: RefCell<Vec<Value>>,
         gets: RefCell<Vec<Value>>,
         slept: RefCell<u64>,
@@ -562,20 +752,37 @@ mod tests {
     impl Fake {
         fn new(gets: Vec<Value>) -> Self {
             Fake {
+                away: RefCell::default(),
+                tries: RefCell::default(),
+                said: RefCell::default(),
+                token: Ok((200, json!({ "token": "ghs_secret" }))),
                 posts: RefCell::default(),
                 gets: RefCell::new(gets),
                 slept: RefCell::default(),
                 post_status: 202,
             }
         }
+
+        /// The next failure to answer with, if any is left.
+        fn next_away(&self) -> Option<Reply> {
+            *self.tries.borrow_mut() += 1;
+            let mut away = self.away.borrow_mut();
+            (!away.is_empty()).then(|| away.remove(0))
+        }
     }
 
     impl Service for Fake {
-        fn post(&self, body: &Value) -> Result<(u16, Value), String> {
+        fn post(&self, body: &Value) -> Reply {
+            if let Some(reply) = self.next_away() {
+                return reply;
+            }
             self.posts.borrow_mut().push(body.clone());
             Ok((self.post_status, json!({})))
         }
-        fn get(&self, _: &[(&str, &str)]) -> Result<(u16, Value), String> {
+        fn get(&self, _: &[(&str, &str)]) -> Reply {
+            if let Some(reply) = self.next_away() {
+                return reply;
+            }
             let mut g = self.gets.borrow_mut();
             Ok((
                 200,
@@ -588,6 +795,23 @@ mod tests {
         }
         fn sleep(&self, d: Duration) {
             *self.slept.borrow_mut() += d.as_secs();
+        }
+        fn commit_token(&self) -> Reply {
+            self.next_away().unwrap_or_else(|| copy(&self.token))
+        }
+        fn now(&self) -> Duration {
+            Duration::from_secs(*self.slept.borrow())
+        }
+        fn say(&self, line: &str) {
+            self.said.borrow_mut().push(line.into());
+        }
+    }
+
+    fn copy(reply: &Reply) -> Reply {
+        match reply {
+            Ok(answer) => Ok(answer.clone()),
+            Err(Failed::Away(e)) => Err(Failed::Away(e.clone())),
+            Err(Failed::Other(e)) => Err(Failed::Other(e.clone())),
         }
     }
 
@@ -853,5 +1077,277 @@ mod tests {
     fn keys_start_with_the_file_path_without_its_extension() {
         assert_eq!(prefix(Path::new("validation.php")), "validation");
         assert_eq!(prefix(Path::new("sub/my.file.json")), "sub/my\\.file");
+    }
+
+    /// The three requests, each as a call that says how it ended.
+    type Call = fn(&Fake) -> Result<(), String>;
+    const CALLS: [(&str, Call); 3] = [
+        ("POST /v1/strings", |f| {
+            retry(f, "POST /v1/strings", || f.post(&json!({}))).map(|_| ())
+        }),
+        ("GET /v1/strings", |f| {
+            retry(f, "GET /v1/strings", || f.get(&[])).map(|_| ())
+        }),
+        ("POST /v1/github-token", |f| commit_token(f).map(|_| ())),
+    ];
+
+    fn away() -> [Reply; 4] {
+        [
+            Err(Failed::Away("no answer: refused".into())),
+            Ok((502, json!({}))),
+            Ok((503, json!({ "message": "Service Unavailable" }))),
+            Ok((504, json!({}))),
+        ]
+    }
+
+    #[test]
+    fn every_request_is_repeated_each_30_seconds_while_the_service_is_away() {
+        for (what, call) in CALLS {
+            let fake = Fake::new(vec![json!({ "strings": [] })]);
+            fake.away.borrow_mut().extend(away());
+            assert_eq!(call(&fake), Ok(()), "{what}");
+            assert_eq!((*fake.tries.borrow(), *fake.slept.borrow()), (5, 120));
+            let said = fake.said.borrow();
+            assert_eq!(said.len(), 4);
+            assert_eq!(
+                said[2],
+                format!("{what}: the service is away (503 {{\"message\":\"Service Unavailable\"}}), trying again in 30 seconds")
+            );
+            assert!(!said.concat().contains("ghs_secret"));
+        }
+    }
+
+    #[test]
+    fn a_request_fails_after_five_minutes_with_the_last_answer() {
+        for (what, call) in CALLS {
+            for reply in away() {
+                let fake = Fake::new(vec![json!({})]);
+                fake.away.borrow_mut().extend((0..50).map(|_| copy(&reply)));
+                let why = match &reply {
+                    Ok((status, res)) => format!("{status} {res}"),
+                    Err(Failed::Away(e) | Failed::Other(e)) => e.clone(),
+                };
+                assert_eq!(
+                    call(&fake),
+                    Err(format!(
+                        "{what}: {why} (the service was away for 5 minutes)"
+                    ))
+                );
+                assert_eq!((*fake.tries.borrow(), *fake.slept.borrow()), (11, 300));
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_fails_at_once_with_its_message() {
+        let a = parse(&args(
+            "sync --url https://t --app mpb --source en --target {locale} --locale es=es-419 --format json",
+        ))
+        .unwrap();
+        let strings = [("k".to_string(), "Hi".to_string(), "en/k".to_string())];
+        for status in [400, 401, 403, 404, 500] {
+            let refusal = || Ok((status, json!({ "error": "no" })));
+            // The first request is the POST, the second the GET.
+            for (ok, what) in [(0, "POST /v1/strings"), (1, "GET /v1/strings")] {
+                let fake = Fake::new(vec![json!({})]);
+                fake.away
+                    .borrow_mut()
+                    .extend((0..ok).map(|_| Ok((202, json!({})))));
+                fake.away.borrow_mut().push(refusal());
+                assert_eq!(
+                    translate(&fake, &a, "es-419", &strings).unwrap_err(),
+                    format!("{what}: {status} {{\"error\":\"no\"}}")
+                );
+                assert_eq!((*fake.tries.borrow(), *fake.slept.borrow()), (ok + 1, 0));
+            }
+            let mut fake = Fake::new(vec![]);
+            fake.token = refusal();
+            assert_eq!(
+                commit_token(&fake).unwrap_err(),
+                format!("POST /v1/github-token: {status} {{\"error\":\"no\"}}")
+            );
+            assert_eq!((*fake.tries.borrow(), *fake.slept.borrow()), (1, 0));
+        }
+        let mut fake = Fake::new(vec![]);
+        fake.token = Err(Failed::Other("bad address".into()));
+        assert_eq!(
+            commit_token(&fake).unwrap_err(),
+            "POST /v1/github-token: bad address"
+        );
+        assert_eq!(*fake.slept.borrow(), 0);
+    }
+
+    #[test]
+    fn time_the_service_was_away_does_not_shorten_the_wait_for_translations() {
+        let a = parse(&args(
+            "sync --url https://t --app mpb --source en --target {locale} --locale es=es-419 --format json --timeout 30",
+        ))
+        .unwrap();
+        let strings = [("k".to_string(), "Hi".to_string(), "en/k".to_string())];
+        let fake = Fake::new(vec![json!({ "strings": [s("k", "pending", None)] })]);
+        // The POST goes through, then the first poll finds the service away for 60 seconds.
+        *fake.away.borrow_mut() = vec![
+            Ok((202, json!({}))),
+            Ok((503, json!({}))),
+            Ok((503, json!({}))),
+        ];
+        let got = translate(&fake, &a, "es-419", &strings).unwrap();
+        assert_eq!(got["k"].status, "pending");
+        assert_eq!(*fake.slept.borrow(), 60 + 30);
+    }
+
+    /// Answers one connection after another with `answers` (status, body); gives its address and what it was sent.
+    fn server(answers: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            let mut got = vec![];
+            for (status, body) in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut length) = (String::new(), 0);
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let line = line.to_lowercase();
+                    if let Some(n) = line.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    head += &line;
+                }
+                reader.read_exact(&mut vec![0; length]).unwrap();
+                got.push(head);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} x\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            got
+        });
+        (url, served)
+    }
+
+    fn github(url: &str, fresh: Duration) -> Token {
+        Token::Github {
+            request_url: format!("{url}/oidc?api-version=2"),
+            request_token: "ask".into(),
+            fresh,
+            current: RefCell::default(),
+        }
+    }
+
+    #[test]
+    fn github_sign_in_token_is_reused_while_fresh_and_replaced_after() {
+        let (url, served) = server(vec![
+            (200, r#"{"value":"one"}"#),
+            (200, r#"{"strings":[]}"#),
+            (200, r#"{"strings":[]}"#),
+        ]);
+        let http = Http::new(&url, github(&url, FRESH));
+        assert_eq!(http.get(&[("app", "a")]).unwrap().0, 200);
+        assert_eq!(http.get(&[("app", "a")]).unwrap().0, 200);
+        let got = served.join().unwrap();
+        assert!(got[0].starts_with("get /oidc?api-version=2&audience=http"));
+        assert!(got[0].contains("authorization: bearer ask"));
+        assert!(got[1].contains("authorization: bearer one"));
+        assert!(got[2].contains("authorization: bearer one"));
+
+        let (url, served) = server(vec![
+            (200, r#"{"value":"one"}"#),
+            (503, "{}"),
+            (200, r#"{"value":"two"}"#),
+            (200, r#"{"token":"t"}"#),
+        ]);
+        let http = Http::new(&url, github(&url, Duration::ZERO));
+        assert_eq!(http.commit_token(), Ok((503, json!({}))));
+        assert_eq!(http.commit_token(), Ok((200, json!({ "token": "t" }))));
+        let got = served.join().unwrap();
+        assert!(got[1].starts_with("post /v1/github-token"));
+        assert!(got[1].contains("authorization: bearer one"));
+        assert!(got[3].contains("authorization: bearer two"));
+    }
+
+    #[test]
+    fn a_lost_connection_is_away_and_a_bad_address_is_not() {
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", gone.local_addr().unwrap());
+        drop(gone);
+        let given = || Token::Given("tr_secret".into());
+        let Err(Failed::Away(why)) = Http::new(&url, given()).get(&[]) else {
+            panic!("not away");
+        };
+        assert!(why.contains("refused"), "{why}");
+        let slow = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut http = Http::new(&format!("http://{}", slow.local_addr().unwrap()), given());
+        http.client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        assert_eq!(http.get(&[]), Err(Failed::Away("timed out".into())));
+        assert!(matches!(
+            Http::new("no address", given()).get(&[]),
+            Err(Failed::Other(_))
+        ));
+    }
+
+    #[test]
+    fn github_refusing_a_sign_in_token_is_told_apart_from_it_being_away() {
+        for (status, body, want) in [
+            (
+                503,
+                "secret",
+                Failed::Away("GitHub gave no sign-in token: 503".into()),
+            ),
+            (
+                403,
+                "secret",
+                Failed::Other("GitHub gave no sign-in token: 403".into()),
+            ),
+            (
+                200,
+                "secret",
+                Failed::Other("GitHub gave no sign-in token: 200".into()),
+            ),
+        ] {
+            let (url, served) = server(vec![(status, body)]);
+            assert_eq!(
+                Http::new(&url, github(&url, FRESH)).commit_token(),
+                Err(want)
+            );
+            served.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_given_token_comes_first_and_none_at_all_is_refused() {
+        let env = |set: &'static [&'static str]| {
+            Token::from_env(move |name| {
+                let empty = name == "TRANSLATE_TOKEN" && !set.contains(&name);
+                (empty || set.contains(&name))
+                    .then(|| if empty { String::new() } else { name.into() })
+            })
+        };
+        assert!(matches!(env(&["TRANSLATE_TOKEN"]), Ok(Token::Given(_))));
+        assert!(matches!(
+            env(&[
+                "TRANSLATE_TOKEN",
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+            ]),
+            Ok(Token::Given(_))
+        ));
+        assert!(matches!(
+            env(&[
+                "ACTIONS_ID_TOKEN_REQUEST_URL",
+                "ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+            ]),
+            Ok(Token::Github { .. })
+        ));
+        assert!(env(&[]).err().unwrap().contains("id-token: write"));
     }
 }
